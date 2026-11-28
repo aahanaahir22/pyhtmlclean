@@ -2,7 +2,7 @@
 
 import unittest
 
-from pyhtmlclean import POLICY_BASIC, Policy, Sanitizer, sanitize, sanitize_srcset, sanitize_url
+from pyhtmlclean import POLICY_BASIC, Policy, Sanitizer, sanitize, sanitize_srcset, sanitize_url, tokenize
 
 DANGEROUS_URLS = [
     "javascript:alert(1)",
@@ -104,6 +104,24 @@ for _index, _url in enumerate(SAFE_URLS, 1):
     )
 
 
+def _output_attribute_values(output, attribute):
+    values = []
+    for token in tokenize(output):
+        if token.type != "start":
+            continue
+        for name, value in token.attributes:
+            if name == attribute:
+                values.append("" if value is None else value)
+    return values
+
+
+def assert_no_raw_nul_split_destination(case, source, attribute):
+    policy = Policy(["a"], {"a": ["href", attribute]})
+    output = sanitize(source, policy)
+    for value in _output_attribute_values(output, attribute):
+        case.assertNotIn("https://evil.example", value.split(), (attribute, output))
+
+
 class URLPolicyTests(unittest.TestCase):
     def test_custom_schemes_cannot_allowlist_blocked_schemes(self):
         for scheme in ("javascript", "vbscript", "data", "file", "blob"):
@@ -169,6 +187,283 @@ class URLPolicyTests(unittest.TestCase):
                     sanitize(good, policy),
                     '<x {0}="https://example.invalid/x">x</x>'.format(attr),
                 )
+
+    def test_lesser_used_url_attributes_are_scheme_validated(self):
+        attrs = [
+            "formaction", "longdesc", "xlink:href", "ping", "data",
+            "codebase", "usemap", "dynsrc", "lowsrc",
+        ]
+        policy = Policy(["x"], {"x": attrs})
+        for attr in attrs:
+            with self.subTest(attr=attr):
+                bad = '<x {0}="javascript:alert(1)">x</x>'.format(attr)
+                good = '<x {0}="https://example.invalid/x">x</x>'.format(attr)
+                self.assertEqual(sanitize(bad, policy), "<x>x</x>")
+                self.assertEqual(
+                    sanitize(good, policy),
+                    '<x {0}="https://example.invalid/x">x</x>'.format(attr),
+                )
+
+    def test_custom_longdesc_and_formaction_are_url_aware(self):
+        policy = Policy(
+            ["img", "button"],
+            {"img": ["src", "longdesc"], "button": ["formaction"]},
+        )
+        self.assertEqual(
+            sanitize('<img src="x" longdesc="javascript:alert(1)">', policy),
+            '<img src="x">',
+        )
+        self.assertEqual(
+            sanitize('<button formaction="javascript:alert(1)">go</button>', policy),
+            '<button>go</button>',
+        )
+        self.assertEqual(
+            sanitize('<img src="x" longdesc="https://example.invalid/description">', policy),
+            '<img src="x" longdesc="https://example.invalid/description">',
+        )
+        self.assertEqual(
+            sanitize('<button formaction="https://example.invalid/submit">go</button>', policy),
+            '<button formaction="https://example.invalid/submit">go</button>',
+        )
+
+    def test_ping_raw_nul_decimal_reference_cannot_create_destination(self):
+        source = '<a href="/x" ping="https://a.example&#\x0032;https://evil.example">x</a>'
+        assert_no_raw_nul_split_destination(self, source, "ping")
+
+    def test_ping_raw_nul_hex_reference_cannot_create_destination(self):
+        source = '<a href="/x" ping="https://a.example&\x00#x20;https://evil.example">x</a>'
+        assert_no_raw_nul_split_destination(self, source, "ping")
+
+    def test_attributionsrc_raw_nul_decimal_reference_cannot_create_destination(self):
+        source = '<a href="/x" attributionsrc="https://a.example&#\x0032;https://evil.example">x</a>'
+        assert_no_raw_nul_split_destination(self, source, "attributionsrc")
+
+    def test_attributionsrc_raw_nul_hex_reference_cannot_create_destination(self):
+        source = '<a href="/x" attributionsrc="https://a.example&\x00#x20;https://evil.example">x</a>'
+        assert_no_raw_nul_split_destination(self, source, "attributionsrc")
+
+    def test_ping_validates_every_url_in_list(self):
+        policy = Policy(["a"], {"a": ["href", "ping"]})
+        self.assertEqual(
+            sanitize('<a href="/x" ping="/one /two">x</a>', policy),
+            '<a href="/x" ping="/one /two">x</a>',
+        )
+        self.assertEqual(
+            sanitize('<a href="/x" ping="/one javascript:alert(1)">x</a>', policy),
+            '<a href="/x">x</a>',
+        )
+
+    def test_ping_unicode_whitespace_does_not_split_destinations(self):
+        policy = Policy(["a"], {"a": ["href", "ping"]})
+        for whitespace in ("\u00a0", "\u2028", "\x0b"):
+            with self.subTest(whitespace=whitespace):
+                source = '<a href="/x" ping="/one{0}/two">x</a>'.format(whitespace)
+                self.assertEqual(
+                    sanitize(source, policy),
+                    '<a href="/x" ping="/one/two">x</a>',
+                )
+
+    def test_url_list_whitespace_only_tokens_are_rejected(self):
+        for attribute in ("ping", "attributionsrc"):
+            policy = Policy(["a"], {"a": ["href", attribute]})
+            for whitespace in ("\u00a0", "\u2003"):
+                with self.subTest(attribute=attribute, whitespace=whitespace):
+                    source = '<a href="/x" {0}="{1}">x</a>'.format(attribute, whitespace)
+                    output = sanitize(source, policy)
+                    self.assertEqual(output, '<a href="/x">x</a>')
+                    self.assertEqual(sanitize(output, policy), output)
+
+    def test_ping_nested_encoded_ascii_whitespace_cannot_create_destinations(self):
+        policy = Policy(["a"], {"a": ["href", "ping"]})
+        for reference in ("&amp;#32;", "&amp;#x09;", "&amp;#x0A;", "&amp;#13;", "&amp;#x0C;"):
+            with self.subTest(reference=reference):
+                source = '<a href="/x" ping="/one{0}/two">x</a>'.format(reference)
+                self.assertEqual(
+                    sanitize(source, policy),
+                    '<a href="/x" ping="/one/two">x</a>',
+                )
+
+    def test_ping_single_decoded_ascii_whitespace_still_splits(self):
+        policy = Policy(["a"], {"a": ["href", "ping"]})
+        self.assertEqual(
+            sanitize('<a href="/x" ping="/one&#32;/two">x</a>', policy),
+            '<a href="/x" ping="/one /two">x</a>',
+        )
+
+    def test_attributionsrc_nested_encoded_ascii_whitespace_cannot_create_destinations(self):
+        policy = Policy(["a"], {"a": ["href", "attributionsrc"]})
+        self.assertEqual(
+            sanitize(
+                '<a href="/x" attributionsrc="https://a.invalid/source&amp;#32;path">x</a>',
+                policy,
+            ),
+            '<a href="/x" attributionsrc="https://a.invalid/sourcepath">x</a>',
+        )
+
+    def test_ping_nested_encoded_dangerous_scheme_is_still_blocked(self):
+        policy = Policy(["a"], {"a": ["href", "ping"]})
+        self.assertEqual(
+            sanitize('<a href="/x" ping="/safe &amp;#106;avascript:alert(1)">x</a>', policy),
+            '<a href="/x">x</a>',
+        )
+
+    def test_attributionsrc_is_url_validated_under_wildcard_policy(self):
+        policy = Policy(["a"], {"a": ["*"]})
+        self.assertEqual(
+            sanitize('<a href="/x" attributionsrc="javascript:alert(1)">x</a>', policy),
+            '<a href="/x">x</a>',
+        )
+
+    def test_attributionsrc_validates_every_url_in_list(self):
+        policy = Policy(["a"], {"a": ["href", "attributionsrc"]})
+        self.assertEqual(
+            sanitize(
+                '<a href="/x" attributionsrc="https://a.invalid/source https://b.invalid/source">x</a>',
+                policy,
+            ),
+            '<a href="/x" attributionsrc="https://a.invalid/source https://b.invalid/source">x</a>',
+        )
+        self.assertEqual(
+            sanitize(
+                '<a href="/x" attributionsrc="https://a.invalid/source javascript:alert(1)">x</a>',
+                policy,
+            ),
+            '<a href="/x">x</a>',
+        )
+
+    def test_empty_attributionsrc_is_preserved(self):
+        policy = Policy(["a"], {"a": ["href", "attributionsrc"]})
+        for source in (
+            '<a href="/x" attributionsrc>x</a>',
+            '<a href="/x" attributionsrc="">x</a>',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    sanitize(source, policy),
+                    '<a href="/x" attributionsrc="">x</a>',
+                )
+
+    def test_ping_reassembled_reference_token_is_rejected_and_idempotent(self):
+        policy = Policy(["a"], {"a": ["href", "ping"]}, allow_relative_urls=True)
+        source = '<a href="/x" ping="&\u00a0#32;">x</a>'
+        once = sanitize(source, policy)
+        twice = sanitize(once, policy)
+        self.assertEqual(once, '<a href="/x">x</a>')
+        self.assertEqual(twice, once)
+
+    def test_attributionsrc_reassembled_reference_token_is_rejected_and_idempotent(self):
+        policy = Policy(["a"], {"a": ["href", "attributionsrc"]}, allow_relative_urls=True)
+        source = '<a href="/x" attributionsrc="&\u00a0#32;">x</a>'
+        once = sanitize(source, policy)
+        twice = sanitize(once, policy)
+        self.assertEqual(once, '<a href="/x">x</a>')
+        self.assertEqual(twice, once)
+
+    def test_single_url_reassembled_reference_is_rejected_and_idempotent(self):
+        policy = Policy(["a"], {"a": ["href"]}, allow_relative_urls=True)
+        source = '<a href="&\u00a0#32;">x</a>'
+        once = sanitize(source, policy)
+        twice = sanitize(once, policy)
+        self.assertEqual(once, "<a>x</a>")
+        self.assertEqual(twice, once)
+
+    def test_single_url_apostrophe_is_stable_across_serialization(self):
+        source = '<a href="data/user\'s-guide">x</a>'
+        once = sanitize(source, "prose")
+        twice = sanitize(once, "prose")
+        self.assertEqual(once, '<a href="data/user&#x27;s-guide">x</a>')
+        self.assertEqual(twice, once)
+
+    def test_serializer_escape_does_not_hide_reference_reassembly(self):
+        policy = Policy(["a"], {"a": ["href"]}, allow_relative_urls=True)
+        source = '<a href="data/user\'s&\u00a0#32;">x</a>'
+        once = sanitize(source, policy)
+        twice = sanitize(once, policy)
+        self.assertEqual(once, "<a>x</a>")
+        self.assertEqual(twice, once)
+
+    def test_empty_formaction_is_rejected_when_relative_urls_are_disabled(self):
+        policy = Policy(
+            ["form", "button"],
+            {"form": ["action"], "button": ["formaction"]},
+            allow_relative_urls=False,
+        )
+        source = '<form action="https://example.invalid/ok"><button formaction="">go</button></form>'
+        output = sanitize(source, policy)
+        self.assertEqual(
+            output,
+            '<form action="https://example.invalid/ok"><button>go</button></form>',
+        )
+        self.assertEqual(sanitize(output, policy), output)
+
+    def test_empty_formaction_is_allowed_when_relative_urls_are_enabled(self):
+        policy = Policy(
+            ["form", "button"],
+            {"form": ["action"], "button": ["formaction"]},
+            allow_relative_urls=True,
+        )
+        source = '<form action="https://example.invalid/ok"><button formaction="">go</button></form>'
+        output = sanitize(source, policy)
+        self.assertEqual(output, source)
+        self.assertEqual(sanitize(output, policy), output)
+
+    def test_url_list_bare_fragment_is_not_a_placeholder_when_relative_urls_are_disabled(self):
+        for attribute in ("ping", "attributionsrc"):
+            with self.subTest(attribute=attribute):
+                policy = Policy(["a"], {"a": ["href", attribute]}, allow_relative_urls=False)
+                source = '<a href="#" {0}="#">x</a>'.format(attribute)
+                output = sanitize(source, policy)
+                self.assertEqual(output, '<a href="#">x</a>')
+                self.assertEqual(sanitize(output, policy), output)
+
+    def test_area_href_fragment_placeholder_survives_relative_opt_out(self):
+        policy = Policy(["area"], {"area": ["href"]}, allow_relative_urls=False)
+        output = sanitize('<area href="#">', policy)
+        self.assertEqual(output, '<area href="#">')
+        self.assertEqual(sanitize(output, policy), output)
+
+    def test_url_list_vertical_tab_reference_is_a_nonempty_invalid_token(self):
+        for attribute in ("ping", "attributionsrc"):
+            with self.subTest(attribute=attribute):
+                policy = Policy(["a"], {"a": ["href", attribute]})
+                source = '<a href="/x" {0}="&#x0b;">x</a>'.format(attribute)
+                output = sanitize(source, policy)
+                self.assertEqual(output, '<a href="/x">x</a>')
+                self.assertEqual(sanitize(output, policy), output)
+
+    def test_url_list_legacy_semicolonless_query_entities_are_preserved(self):
+        value = "https://a.invalid/?x=1&copy=1 https://b.invalid/?y=2&copy=1"
+        escaped = "https://a.invalid/?x=1&amp;copy=1 https://b.invalid/?y=2&amp;copy=1"
+        for attribute in ("ping", "attributionsrc"):
+            with self.subTest(attribute=attribute):
+                policy = Policy(["a"], {"a": ["href", attribute]})
+                source = '<a href="/x" {0}="{1}">x</a>'.format(attribute, value)
+                output = sanitize(source, policy)
+                self.assertEqual(
+                    output,
+                    '<a href="/x" {0}="{1}">x</a>'.format(attribute, escaped),
+                )
+                self.assertEqual(sanitize(output, policy), output)
+
+    def test_protocol_relative_rewrite_respects_scheme_allowlist_everywhere(self):
+        policy = Policy(
+            ["a", "img"],
+            {"a": ["href", "ping"], "img": ["srcset"]},
+            schemes=["http"],
+            allow_protocol_relative=True,
+            allow_relative_urls=False,
+        )
+        self.assertEqual(sanitize('<a href="//example.invalid/x">x</a>', policy), "<a>x</a>")
+        self.assertIsNone(sanitize_srcset("//example.invalid/x.png 1x", policy))
+        self.assertEqual(
+            sanitize('<a href="http://example.invalid/x" ping="//example.invalid/x">x</a>', policy),
+            '<a href="http://example.invalid/x">x</a>',
+        )
+        https_policy = policy.replace(schemes=["http", "https"])
+        self.assertEqual(
+            sanitize('<a href="//example.invalid/x">x</a>', https_policy),
+            '<a href="https://example.invalid/x">x</a>',
+        )
 
     def test_target_values_are_limited(self):
         self.assertEqual(
@@ -292,3 +587,38 @@ class SrcsetTests(unittest.TestCase):
             sanitize_srcset("//example.invalid/x.png 1x", policy),
             "https://example.invalid/x.png 1x",
         )
+
+    def test_srcset_non_ascii_whitespace_only_candidate_is_rejected(self):
+        for value in ("\u00a0", "\u00a0 1x", "\u00a0, /x.png 1x"):
+            with self.subTest(value=value):
+                self.assertIsNone(sanitize_srcset(value, POLICY_BASIC))
+
+    def test_srcset_descriptor_cannot_be_promoted_after_url_cleanup(self):
+        output = sanitize('<img srcset="\u00a0 1x">', "basic")
+        self.assertEqual(output, "<img>")
+        self.assertEqual(sanitize(output, "basic"), output)
+
+    def test_srcset_trailing_commas_are_rejected(self):
+        for value in ("/x.png,", "/x.png, ", "/x.png 1x,", "/x.png 1x, "):
+            with self.subTest(value=value):
+                self.assertIsNone(sanitize_srcset(value, POLICY_BASIC))
+
+    def test_srcset_boundaries_use_one_attribute_decode(self):
+        self.assertEqual(sanitize_srcset("/x&amp;#32;1x", POLICY_BASIC), "/x1x")
+        self.assertEqual(sanitize_srcset("/x&#32;1x", POLICY_BASIC), "/x 1x")
+
+    def test_srcset_canonical_trailing_comma_breaks_fixed_point(self):
+        self.assertIsNone(sanitize_srcset("/x,\u00a0 1x", POLICY_BASIC))
+
+    def test_srcset_serialized_urls_are_idempotent_under_presets(self):
+        values = (
+            "data/a.png?x=1&amp;amp;y=2 1x",
+            "data/user's-image.png 1x",
+            "data/a.png?x=1&amp;y=2 1x",
+        )
+        for policy in ("basic", "prose"):
+            for value in values:
+                with self.subTest(policy=policy, value=value):
+                    html = '<img srcset="{0}">'.format(value)
+                    once = sanitize(html, policy)
+                    self.assertEqual(sanitize(once, policy), once)

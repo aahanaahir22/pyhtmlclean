@@ -124,6 +124,15 @@ class SerializerTests(unittest.TestCase):
     def test_unquoted_slash_is_part_of_url_like_browsers_parse_it(self):
         self.assertEqual(sanitize("<a href=/x/>x</a>"), '<a href="/x/">x</a>')
 
+    def test_leading_equals_attribute_name_is_preserved_then_dropped(self):
+        source = '<a =href="https://example.com">x</a>'
+        start = next(tokenize(source))
+        self.assertEqual(start.attributes, (("=href", "https://example.com"),))
+        policy = Policy(["a"], {"a": ["href"]})
+        output = sanitize(source, policy)
+        self.assertEqual(output, "<a>x</a>")
+        self.assertNotIn("href", output)
+
     def test_spaced_slash_is_self_closing_syntax(self):
         self.assertEqual(sanitize("<br />x"), "<br>x")
 
@@ -223,8 +232,8 @@ class TokenAndNoiseTests(unittest.TestCase):
     def test_bogus_comment_is_removed(self):
         self.assertEqual(sanitize("<!bogus><p>x</p>"), "<p>x</p>")
 
-    def test_nul_bytes_are_stripped(self):
-        self.assertEqual(sanitize("a\x00b<p>\x00x</p>"), "ab<p>x</p>")
+    def test_nul_bytes_are_replaced(self):
+        self.assertEqual(sanitize("a\x00b<p>\x00x</p>"), "a\ufffdb<p>\ufffdx</p>")
 
     def test_rawtext_close_with_slash_variant_is_recognized(self):
         self.assertEqual(sanitize("<script>x</script/foo><p>safe</p>"), "<p>safe</p>")
@@ -342,9 +351,37 @@ class LimitAndPolicyTests(unittest.TestCase):
         policy = Policy(["p"], {"p": ["*"]})
         self.assertEqual(sanitize('<p onclick="x">x</p>', policy), "<p>x</p>")
 
+    def test_nul_obfuscated_attribute_names_never_survive_star_policy(self):
+        policy = Policy(["a"], {"a": ["*"]})
+        cases = (
+            ('on\x00click', "alert(1)"),
+            ('hr\x00ef', "javascript:alert(1)"),
+            ('pi\x00ng', "https://evil.example"),
+        )
+        for attr, value in cases:
+            with self.subTest(attr=attr):
+                source = '<a {0}="{1}">x</a>'.format(attr, value)
+                output = sanitize(source, policy)
+                self.assertEqual(output, "<a>x</a>")
+                self.assertNotIn("\x00", output)
+
+    def test_invalid_attribute_names_are_dropped_before_star_policy(self):
+        policy = Policy(["a"], {"a": ["*"]})
+        for attr in ("x\x01y", "x\x7fy", 'x"y', "x'y", "x<y", "\ufdd0x", "\ufffex"):
+            with self.subTest(attr=attr):
+                source = '<a {0}="x">x</a>'.format(attr)
+                self.assertEqual(sanitize(source, policy), "<a>x</a>")
+
+    def test_raw_nuls_are_replaced_before_serialization(self):
+        policy = Policy(["p"], {"p": ["title"]})
+        output = sanitize('<p title="a\x00b">x\x00y</p>', policy)
+        self.assertEqual(output, '<p title="a\ufffdb">x\ufffdy</p>')
+        self.assertNotIn("\x00", output)
+        self.assertEqual(sanitize(output, policy), output)
+
     def test_hard_deny_attributes_are_never_allowed(self):
         policy = Policy(["p"], {"p": ["*"]})
-        for attr in ("srcdoc", "formaction", "xlink:href", "is"):
+        for attr in ("srcdoc", "is"):
             with self.subTest(attr=attr):
                 self.assertEqual(sanitize('<p {0}="x">x</p>'.format(attr), policy), "<p>x</p>")
 

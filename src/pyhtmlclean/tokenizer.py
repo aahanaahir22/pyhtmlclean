@@ -275,12 +275,11 @@ class Tokenizer(Iterator[Token]):
                 continue
 
             attr_start = scan
+            if source[scan] == "=":
+                scan += 1
             while (scan < size and not _is_html_space(source[scan])
                    and source[scan] not in "=/>"):
                 scan += 1
-            if scan == attr_start:
-                scan += 1
-                continue
             attr_name = _ascii_lower(source[attr_start:scan])
             while scan < size and _is_html_space(source[scan]):
                 scan += 1

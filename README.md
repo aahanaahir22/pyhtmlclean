@@ -14,7 +14,7 @@ No runtime dependencies. The package includes a `py.typed` marker for type check
 
 ## Verified test count
 
-The offline `unittest` suite passes **464 tests** on Python 3.9:
+The offline `unittest` suite passes **502 tests** on Python 3.9:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests
@@ -89,7 +89,7 @@ Important policy fields:
 | `max_tokens` | `100000` | Maximum tokenizer tokens before a typed error. |
 | `max_input_bytes` | `524288` | Maximum UTF-8 input size before a typed error. |
 
-Attribute entries ending in `*` are prefix wildcards, so `data-*` can be enabled deliberately. Event handlers, `srcdoc`, `formaction`, `xlink:href` and `is` are hard-denied even when a broad custom attribute rule exists.
+Attribute entries ending in `*` are prefix wildcards, so `data-*` can be enabled deliberately. Attribute names containing controls, quotes, `<`, `>`, `/`, `=` or noncharacters are dropped before policy matching, including under a full wildcard. Event handlers, `srcdoc` and `is` are hard-denied even when a broad custom attribute rule exists. URL-bearing attributes such as `formaction` and `xlink:href` are scheme-validated when a custom policy explicitly allows them.
 
 ## API
 
@@ -130,11 +130,11 @@ assert report['attributes_dropped'] == {'onclick': 1}
 assert report['comments_removed'] == 1
 ```
 
-The report includes input and output lengths, token count, allowed and stripped elements, dropped attributes, blocked URL attributes, comments, processing instructions, CDATA sections, doctypes, NUL bytes and dropped raw-text character counts.
+The report includes input and output lengths, token count, allowed and stripped elements, dropped attributes, blocked URL attributes, comments, processing instructions, CDATA sections, doctypes, the count of raw NUL input bytes reported as `nul_bytes_removed`, and dropped raw-text character counts.
 
 ## URL hardening
 
-`href`, `src`, `action`, `poster`, `cite`, `background` and `srcset` are URL-aware. Before the scheme is checked, values are entity-decoded and ASCII controls, tabs, newlines and whitespace are removed. This blocks direct and obfuscated forms of `javascript:`, `vbscript:`, `data:`, `file:`, `blob:` and every other scheme not in the explicit allowlist. The five dangerous schemes are hard-blocked even if a custom policy names them.
+`href`, `src`, `action`, `poster`, `cite`, `background`, `formaction`, `longdesc`, `xlink:href`, `ping`, `attributionsrc`, `data`, `codebase`, `usemap`, `dynsrc`, `lowsrc` and `srcset` are URL-aware. Before the scheme is checked, values are entity-decoded with HTML attribute-value rules and ASCII controls, tabs, newlines and whitespace are removed. This blocks direct and obfuscated forms of `javascript:`, `vbscript:`, `data:`, `file:`, `blob:` and every other scheme not in the explicit allowlist. The five dangerous schemes are hard-blocked even if a custom policy names them.
 
 Examples that are blocked:
 
@@ -146,7 +146,7 @@ java\nscript:alert(1)
 javascript&colon;alert(1)
 ```
 
-`srcset` candidates are parsed and validated individually. One invalid or dangerous candidate causes the whole `srcset` attribute to be dropped, avoiding browser error-recovery differences.
+`srcset` candidates are parsed after the single attribute decode performed by HTML parsing and are validated individually. Empty canonical URLs, trailing commas and descriptor promotion are rejected, and the serialized candidate list must reparse to exactly the validated list. One invalid or dangerous candidate causes the whole `srcset` attribute to be dropped, avoiding browser error-recovery differences. `ping` and `attributionsrc` are treated as ASCII-whitespace-separated URL lists, matching HTML token boundaries, and one invalid or dangerous URL causes the whole attribute to be dropped. URL lists are split after the same single attribute decode; deeper entity decoding is used only inside each token's URL security check, so nested references cannot create additional list entries. The attribute decoder preserves numeric references to U+000B and follows the HTML legacy named-reference rule for attribute values, so those references cannot erase a token or rewrite a query. Raw NULs in URL-list attribute input are replaced with U+FFFD before that decode, matching HTML attribute tokenization, and are never deleted into a synthetic separator. Each emitted URL value must be a fixed point of the same validation, so a canonical value that would change, become empty, or become unsafe on the next pass is rejected. For single URL attributes, that fixed point is checked against the exact spelling produced by the attribute serializer and read back on a later pass. Because an explicitly empty `formaction` submits to the document URL instead of the owning form's action, it is rejected when `allow_relative_urls` is false. A bare `#` placeholder is exempted from relative URL policy only for `href` on `<a>` or `<area>`. Protocol-relative rewrites are emitted as `https:` only when the `https` scheme itself is allowed.
 
 ## Inline CSS
 
@@ -168,7 +168,7 @@ policy = Policy(
 
 ## mXSS and parser hardening
 
-The sanitizer removes HTML comments including `--!>` forms, processing instructions, CDATA sections and doctypes. NUL bytes are stripped before tokenization. Foreign-content vectors in SVG and MathML, template breakout vectors, raw-text confusion and malformed markup cannot survive because output is serialized from scratch instead of copying input markup.
+The sanitizer removes HTML comments including `--!>` forms, processing instructions, CDATA sections and doctypes. NUL bytes are never deleted before tokenization, so they cannot fuse malformed character references. Raw NULs in text and attribute values are replaced with U+FFFD before validation and serialization, matching browser input handling, so serialized output contains no raw NUL bytes and needs no cleanup after validation. Foreign-content vectors in SVG and MathML, template breakout vectors, raw-text confusion and malformed markup cannot survive because output is serialized from scratch instead of copying input markup.
 
 The tokenizer consumes raw-text regions in disjoint linear scans. It does not lowercase or rescan the whole document for each region. Resource limits raise typed errors:
 

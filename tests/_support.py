@@ -9,8 +9,12 @@ FORBIDDEN_TAGS = {
     "template", "textarea", "title", "xmp", "noembed", "noframes", "plaintext",
     "applet", "frame", "frameset", "base", "meta", "link",
 }
-URL_ATTRS = {"href", "src", "action", "poster", "cite", "background", "srcset"}
-HARD_ATTRS = {"srcdoc", "formaction", "xlink:href", "is"}
+URL_ATTRS = {
+    "href", "src", "action", "poster", "cite", "background", "srcset",
+    "formaction", "longdesc", "xlink:href", "ping", "data", "codebase",
+    "usemap", "dynsrc", "lowsrc", "attributionsrc",
+}
+HARD_ATTRS = {"srcdoc", "is"}
 NON_MARKUP_TOKENS = {"comment", "bogus_comment", "pi", "doctype", "cdata", "rawtext"}
 
 
@@ -35,6 +39,12 @@ def assert_inert_output(case: unittest.TestCase, output: str, original: str) -> 
                                 sanitize_url(pieces[0], POLICY_BASIC),
                                 (name, value, original),
                             )
+                elif name in {"ping", "attributionsrc"}:
+                    for part in value.split():
+                        case.assertIsNotNone(
+                            sanitize_url(part, POLICY_BASIC),
+                            (name, value, original),
+                        )
                 else:
                     case.assertIsNotNone(
                         sanitize_url(value, POLICY_BASIC),

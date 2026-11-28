@@ -7,6 +7,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .entities import (
     decode_entities,
+    decode_entities_attribute,
+    decode_entities_attribute_deep,
     decode_entities_deep,
     escape_attribute,
     escape_text,
@@ -25,10 +27,16 @@ HARD_DISALLOWED_ELEMENTS = frozenset(set(DROP_CONTENT_ELEMENTS) | {
     "html", "head", "body", "base", "meta", "link",
 })
 
-URL_ATTRIBUTES = frozenset({"href", "src", "action", "poster", "cite", "background"})
+URL_ATTRIBUTES = frozenset({
+    "href", "src", "action", "poster", "cite", "background", "formaction",
+    "longdesc", "xlink:href", "ping", "attributionsrc", "data", "codebase",
+    "usemap", "dynsrc", "lowsrc",
+})
 BLOCKED_URL_SCHEMES = frozenset({"javascript", "vbscript", "data", "file", "blob"})
 SAFE_TARGETS = frozenset({"_blank", "_self", "_parent", "_top"})
 FOREIGN_SELF_CLOSING = frozenset({"svg", "math"})
+
+_HTML_ASCII_WHITESPACE = " \t\n\r\f"
 
 P_CLOSERS = frozenset({
     "address", "article", "aside", "blockquote", "div", "dl", "fieldset", "footer",
@@ -54,8 +62,14 @@ def _is_ignorable_url_char(ch: str) -> bool:
 
 
 def _canonical_url_text(raw: str) -> str:
-    decoded = decode_entities_deep(raw)
+    decoded = decode_entities_attribute_deep(raw)
     return "".join(ch for ch in decoded if not _is_ignorable_url_char(ch))
+
+
+def _is_serializer_roundtrip(raw: str, value: str) -> bool:
+    """Return whether raw is the serializer form of value and reads back exactly."""
+
+    return raw == escape_attribute(value) and decode_entities_attribute(raw) == value
 
 
 def _valid_scheme_name(value: str) -> bool:
@@ -89,10 +103,12 @@ def _looks_like_encoded_scheme_obfuscation(raw: str, canonical: str) -> bool:
     decoding; treating that malformed remainder as hostile avoids depending on
     browser error-recovery details. Ordinary relative names such as
     ``javascriptor`` remain allowed because the next character is ASCII
-    alphanumeric.
+    alphanumeric. An exact serializer round trip is not suspicious merely
+    because escaping introduced an ampersand: the emitted references are
+    unambiguous and read back to the canonical value.
     """
 
-    if "&" not in raw:
+    if "&" not in raw or _is_serializer_roundtrip(raw, canonical):
         return False
     lower = canonical.lower()
     for scheme in BLOCKED_URL_SCHEMES:
@@ -104,11 +120,18 @@ def _looks_like_encoded_scheme_obfuscation(raw: str, canonical: str) -> bool:
     return False
 
 
-def sanitize_url(raw: str, policy: Policy) -> Optional[str]:
-    """Canonicalize and validate a URL under policy, or return None."""
-
+def _sanitize_url_once(
+    raw: str,
+    policy: Policy,
+    allow_fragment: bool,
+    empty_is_document_url: bool,
+) -> Optional[str]:
     url = _canonical_url_text(raw)
-    if url == "" or url == "#":
+    if url == "":
+        if empty_is_document_url and not policy.allow_relative_urls:
+            return None
+        return url
+    if url == "#" and allow_fragment:
         return url
     if _looks_like_encoded_scheme_obfuscation(raw, url):
         return None
@@ -117,7 +140,11 @@ def sanitize_url(raw: str, policy: Policy) -> Optional[str]:
     if url.startswith("//"):
         if not policy.allow_protocol_relative:
             return None
-        return "https:" + url
+        rewritten = "https:" + url
+        scheme = _extract_scheme(rewritten)
+        if scheme is None or scheme in BLOCKED_URL_SCHEMES or scheme not in policy.schemes:
+            return None
+        return rewritten
     scheme = _extract_scheme(url)
     if scheme is not None:
         if scheme in BLOCKED_URL_SCHEMES:
@@ -128,6 +155,86 @@ def sanitize_url(raw: str, policy: Policy) -> Optional[str]:
     if policy.allow_relative_urls:
         return url
     return None
+
+
+def sanitize_url(
+    raw: str,
+    policy: Policy,
+    *,
+    allow_fragment: bool = False,
+    empty_is_document_url: bool = False,
+) -> Optional[str]:
+    """Canonicalize and validate a URL under policy, or return None.
+
+    The fixed-point input is the exact attribute spelling emitted by the
+    serializer, since that spelling is what a later sanitize pass tokenizes.
+    """
+
+    url = _sanitize_url_once(raw, policy, allow_fragment, empty_is_document_url)
+    if url is None or url == "":
+        return url
+    serialized = escape_attribute(url)
+    if not _is_serializer_roundtrip(serialized, url):
+        return None
+    second_pass = _sanitize_url_once(serialized, policy, allow_fragment, empty_is_document_url)
+    if second_pass != url:
+        return None
+    return url
+
+
+def _browser_input(value: str) -> str:
+    return value.replace("\x00", "\ufffd")
+
+
+def _split_html_ascii_whitespace(value: str) -> List[str]:
+    tokens = []
+    current = []
+    for ch in value:
+        if ch in _HTML_ASCII_WHITESPACE:
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _sanitize_url_list_token(token: str, policy: Policy) -> Optional[str]:
+    url = sanitize_url(token, policy)
+    if url is None or url == "":
+        return None
+    second_pass = sanitize_url(url, policy)
+    if second_pass != url:
+        return None
+    return url
+
+
+def _sanitize_url_list(raw: str, policy: Policy, allow_empty: bool = False) -> Optional[str]:
+    decoded = decode_entities_attribute(_browser_input(raw))
+    tokens = _split_html_ascii_whitespace(decoded)
+    if not tokens:
+        return "" if allow_empty else None
+    urls = []
+    for token in tokens:
+        url = _sanitize_url_list_token(token, policy)
+        if url is None:
+            return None
+        urls.append(url)
+    return " ".join(urls)
+
+
+def sanitize_ping(raw: str, policy: Policy) -> Optional[str]:
+    """Validate the ASCII-whitespace-separated URL list carried by a ping attribute."""
+
+    return _sanitize_url_list(raw, policy)
+
+
+def sanitize_attributionsrc(raw: str, policy: Policy) -> Optional[str]:
+    """Validate the URL list carried by an attributionsrc attribute."""
+
+    return _sanitize_url_list(raw, policy, allow_empty=True)
 
 
 def _is_digits(value: str) -> bool:
@@ -151,7 +258,7 @@ def _valid_srcset_descriptor(descriptor: str) -> Tuple[str, bool]:
     return "", False
 
 
-_SRCSET_ASCII_WHITESPACE = " \t\n\r\f"
+_SRCSET_ASCII_WHITESPACE = _HTML_ASCII_WHITESPACE
 
 
 def _parse_srcset_candidates(value: str) -> Optional[List[Tuple[str, Tuple[str, ...]]]]:
@@ -185,6 +292,11 @@ def _parse_srcset_candidates(value: str) -> Optional[List[Tuple[str, Tuple[str, 
                 return None
             url = url[:-1]
             if not url:
+                return None
+            lookahead = pos
+            while lookahead < size and value[lookahead] in _SRCSET_ASCII_WHITESPACE:
+                lookahead += 1
+            if lookahead >= size:
                 return None
         else:
             while pos < size and value[pos] in _SRCSET_ASCII_WHITESPACE:
@@ -254,14 +366,15 @@ def _parse_srcset_candidates(value: str) -> Optional[List[Tuple[str, Tuple[str, 
 def sanitize_srcset(raw: str, policy: Policy) -> Optional[str]:
     """Validate a srcset strictly. Any invalid candidate drops the attribute."""
 
-    decoded = decode_entities_deep(raw)
+    decoded = decode_entities_attribute(_browser_input(raw))
     parsed = _parse_srcset_candidates(decoded)
     if parsed is None:
         return None
     candidates = []
+    validated = []  # type: List[Tuple[str, Tuple[str, ...]]]
     for raw_url, raw_descriptors in parsed:
-        url = sanitize_url(raw_url, policy)
-        if url is None:
+        url = _sanitize_url_list_token(raw_url, policy)
+        if url is None or not url:
             return None
         descriptors = []
         seen = set()
@@ -275,11 +388,16 @@ def sanitize_srcset(raw: str, policy: Policy) -> Optional[str]:
             return None
         if "height" in seen and "width" not in seen:
             return None
+        descriptor_tuple = tuple(descriptors)
+        validated.append((url, descriptor_tuple))
         candidate = url
         if descriptors:
             candidate += " " + " ".join(descriptors)
         candidates.append(candidate)
-    return ", ".join(candidates)
+    serialized = ", ".join(candidates)
+    if _parse_srcset_candidates(serialized) != validated:
+        return None
+    return serialized
 
 
 SAFE_CSS_FUNCTIONS = frozenset({
@@ -462,6 +580,25 @@ def _sanitize_identifier(value: str, policy: Policy) -> Optional[str]:
     return value
 
 
+_ATTRIBUTE_NAME_FORBIDDEN_CHARS = frozenset({" ", "\"", "'", "/", "=", "<", ">"})
+
+
+def _is_unicode_noncharacter(code: int) -> bool:
+    return 0xFDD0 <= code <= 0xFDEF or (code & 0xFFFE) == 0xFFFE
+
+
+def _valid_attribute_name(name: str) -> bool:
+    if not name:
+        return False
+    for ch in name:
+        code = ord(ch)
+        if code <= 0x1F or 0x7F <= code <= 0x9F:
+            return False
+        if ch in _ATTRIBUTE_NAME_FORBIDDEN_CHARS or _is_unicode_noncharacter(code):
+            return False
+    return True
+
+
 def _attribute_stats_increment(stats: Optional[Dict[str, Counter]], key: str, name: str) -> None:
     if stats is not None:
         stats[key][name] += 1
@@ -477,9 +614,12 @@ def sanitize_attributes(
 
     result = []
     seen = set()
-    hard_denied = {"srcdoc", "formaction", "xlink:href", "is"}
+    hard_denied = {"srcdoc", "is"}
     for raw_name, raw_value in attributes:
         name = raw_name.lower()
+        if not _valid_attribute_name(name):
+            _attribute_stats_increment(stats, "attributes_dropped", name)
+            continue
         if name in seen:
             _attribute_stats_increment(stats, "duplicate_attributes", name)
             continue
@@ -491,18 +631,33 @@ def sanitize_attributes(
             _attribute_stats_increment(stats, "attributes_dropped", name)
             continue
 
-        value = "" if raw_value is None else decode_entities(raw_value)
+        attribute_input = "" if raw_value is None else _browser_input(raw_value)
+        value = decode_entities(attribute_input)
         canonical = None  # type: Optional[str]
-        if name in URL_ATTRIBUTES:
-            canonical = sanitize_url("" if raw_value is None else raw_value, policy)
+        if name == "ping":
+            canonical = sanitize_ping(attribute_input, policy)
+            if canonical is None:
+                _attribute_stats_increment(stats, "urls_blocked", name)
+        elif name == "attributionsrc":
+            canonical = sanitize_attributionsrc(attribute_input, policy)
+            if canonical is None:
+                _attribute_stats_increment(stats, "urls_blocked", name)
+        elif name in URL_ATTRIBUTES:
+            allow_fragment = name == "href" and element in {"a", "area"}
+            canonical = sanitize_url(
+                attribute_input,
+                policy,
+                allow_fragment=allow_fragment,
+                empty_is_document_url=name == "formaction",
+            )
             if canonical is None:
                 _attribute_stats_increment(stats, "urls_blocked", name)
         elif name == "srcset":
-            canonical = sanitize_srcset("" if raw_value is None else raw_value, policy)
+            canonical = sanitize_srcset(attribute_input, policy)
             if canonical is None:
                 _attribute_stats_increment(stats, "urls_blocked", name)
         elif name == "style":
-            canonical = sanitize_style("" if raw_value is None else raw_value, policy)
+            canonical = sanitize_style(attribute_input, policy)
         elif name in {"id", "name"}:
             canonical = _sanitize_identifier(value, policy)
         elif name == "target":
@@ -601,9 +756,6 @@ def sanitize_with_policy(source: str, policy: Policy, audit: Optional[_AuditStat
     nul_count = source.count("\x00")
     if audit is not None:
         audit.nul_bytes_removed = nul_count
-    if nul_count:
-        source = source.replace("\x00", "")
-
     out = []
     stack = []
     drop_name = ""
@@ -684,7 +836,7 @@ def sanitize_with_policy(source: str, policy: Policy, audit: Optional[_AuditStat
             continue
 
         if token.type in {"text", "rawtext"}:
-            out.append(escape_text(decode_entities(token.data)))
+            out.append(escape_text(decode_entities(_browser_input(token.data))))
             continue
 
         if token.type == "end":
